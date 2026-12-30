@@ -1,0 +1,15 @@
+{
+ "about": "Hook patterns shown on the Editing Kit page and in the Hook menu of a new chat. Edit them freely.",
+ "rules": [
+  "The first frame already shows the topic. Never open on a greeting, a logo or a black screen.",
+  "Say the hook within about two seconds.",
+  "Be specific: a number, a date, a name or a place.",
+  "Pay off the hook in the video."
+ ],
+ "hooks": [
+  {"id": "one-number", "name": "One number", "line": "[Number] [thing]. Here is what it means.", "example": "Your phone checks for signal 2,000 times a day. Here is what that costs you.", "visual": "The number fills the screen, then shrinks next to the subject.", "best": "Facts, money, science", "why": "A concrete number is easy to understand without context.", "proof": "test"},
+  {"id": "stop-doing", "name": "Stop doing this", "line": "Stop [common habit]. Do [better habit].", "example": "Stop rinsing after you brush. Spit, and leave it.", "visual": "The habit on screen, crossed out on the word stop.", "best": "Tips and how-to", "why": "It speaks to something the viewer already does.", "proof": "test"},
+  {"id": "look-closer", "name": "Look closer", "line": "Have you noticed [detail] on [everyday object]?", "example": "Have you noticed the tiny hole in an aeroplane window?", "visual": "Start on the detail, then pull back to the whole object.", "best": "Curiosities and design stories", "why": "The viewer wants to check their own memory.", "proof": "test"}
+ ],
+ "sources": []
+}

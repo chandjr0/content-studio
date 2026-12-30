@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# save-key meta | elevenlabs    saves a key in <workspace>/.secrets without showing it on screen
+set -e
+CODE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+case "$1" in meta) N=meta.token;; elevenlabs) N=elevenlabs.key;; *) sed -n 2p "$0"; exit 2;; esac
+D="${STUDIO_HOME:-$CODE/workspace}/.secrets"; umask 077; mkdir -p "$D"
+read -rsp "Paste the key, then press Enter: " T; echo
+[ -n "$T" ] || { echo "Nothing pasted, nothing saved."; exit 1; }
+printf '%s' "$T" > "$D/$N"; chmod 600 "$D/$N"; echo "Saved (${#T} characters)."

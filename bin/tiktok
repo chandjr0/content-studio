@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""Post and schedule reels on our own TikTok accounts through your own TikTok developer app.
+  tiktok connect                         print the TikTok login link (Content Studio: Connections -> Connect TikTok does this for you)
+  tiktok finish "<url from callback>"    finish a login: saves that account's tokens
+  tiktok accounts                        connected accounts, and what TikTok lets each one post
+  tiktok add <account> "2026-12-18 19:00" <video.mp4> <caption.txt>   queue a reel
+  tiktok list                            show the queue
+  tiktok remove <id ...>                 drop waiting posts
+  tiktok run                             post what is due (called every 2 minutes by the timer)
+  tiktok post <account> <video.mp4> <caption.txt>   post right now (ONLY with the owner's OK)
+Keys: .secrets/tiktok.json (client_key, client_secret, redirect_uri, optional "public": true once TikTok approved the app).
+Tokens: .secrets/tiktok-tokens.json. Neither is ever printed. Queue: Posts/tiktok-queue.json.
+Until TikTok approves the app, videos go to the account's TikTok drafts (inbox): open TikTok, paste the caption, post."""
+import contextlib, datetime, fcntl, json, math, os, secrets, sys, time, urllib.error, urllib.parse, urllib.request
+from zoneinfo import ZoneInfo
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "studio"))
+import config
+from config import ROOT, secret
+KEYS = os.environ.get("TT_KEYS", secret("tiktok.json"))
+TOKENS = os.environ.get("TT_TOKENS", secret("tiktok-tokens.json"))
+QUEUE = os.environ.get("TT_QUEUE", f"{ROOT}/Posts/tiktok-queue.json")
+API = os.environ.get("TT_API", "https://open.tiktokapis.com")
+AUTH = "https://www.tiktok.com/v2/auth/authorize/"
+SCOPES = "user.info.basic,video.publish,video.upload"
+STATS = "user.info.stats,video.list"  # numbers; asked for only when "stats": true is in .secrets/tiktok.json (the app must have these scopes first)
+def scopes(): return SCOPES + ("," + STATS if jload(KEYS, {}).get("stats") else "")
+ZONE = ZoneInfo(config.get("timezone"))
+LATE = 3 * 3600  # more than 3 h late: marked "missed", not posted at a bad time
+MB = 1024 * 1024
+
+
+class Err(Exception):
+    pass
+
+
+def keys():
+    try: k = json.load(open(KEYS))
+    except (OSError, ValueError): raise Err(".secrets/tiktok.json is missing or broken")
+    if not k.get("client_key") or "PASTE" in k.get("client_key", "") + k.get("client_secret", ""): raise Err("put the client key and secret in .secrets/tiktok.json first")
+    return k
+
+
+def jload(p, d):
+    try: return json.load(open(p))
+    except (OSError, ValueError): return d
+
+
+def jsave(p, v):
+    t = p + ".tmp"
+    with open(os.open(t, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f: json.dump(v, f, indent=1, ensure_ascii=False)
+    os.replace(t, p)
+
+
+@contextlib.contextmanager
+def lock():
+    with open(QUEUE + ".lock", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX); yield
+
+
+def req(method, url, token=None, form=None, body=None, headers=None, timeout=120):
+    h = dict(headers or {})
+    if token: h["Authorization"] = "Bearer " + token
+    data = None
+    if form is not None: data = urllib.parse.urlencode(form).encode(); h["Content-Type"] = "application/x-www-form-urlencoded"
+    elif body is not None and not isinstance(body, bytes): data = json.dumps(body).encode(); h["Content-Type"] = "application/json; charset=UTF-8"
+    else: data = body
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, data=data, headers=h, method=method), timeout=timeout) as r:
+            raw = r.read()
+    except urllib.error.HTTPError as e:
+        raw = e.read()
+        try: j = json.loads(raw)
+        except ValueError: raise Err(f"TikTok answered {e.code}")
+        er = j.get("error") or {}
+        raise Err(f"{er.get('code')}: {er.get('message')}" if isinstance(er, dict) else j.get("error_description") or str(er) or f"TikTok answered {e.code}") from None
+    except urllib.error.URLError as e: raise Err(f"can't reach TikTok ({e.reason})")
+    if not raw: return {}
+    try: j = json.loads(raw)
+    except ValueError: return {}
+    if not isinstance(j, dict): return {}
+    er = j.get("error")
+    if isinstance(er, dict) and er.get("code") not in (None, "ok"): raise Err(f"{er.get('code')}: {er.get('message', '')}".strip(": "))
+    if isinstance(er, str) and er: raise Err(j.get("error_description") or er)
+    return j
+
+
+# ---- login ----
+def connect():
+    k = keys(); st = secrets.token_urlsafe(16)
+    old = jload(TOKENS + ".state", {}); pend = {k: t for k, t in old.get("pending", {}).items() if time.time() - t < 1800}
+    pend[st] = time.time(); jsave(TOKENS + ".state", dict(pending=pend))  # several logins can be open at once
+    return AUTH + "?" + urllib.parse.urlencode(dict(client_key=k["client_key"], scope=scopes(), response_type="code", redirect_uri=k["redirect_uri"], state=st, disable_auto_auth=1))  # always show the TikTok page, so another account can be picked
+
+
+def finish(url):
+    q = urllib.parse.parse_qs(urllib.parse.urlparse(url.strip()).query) if "?" in url else urllib.parse.parse_qs(url.strip())
+    if q.get("error"): raise Err("TikTok said: " + q["error"][0] + " " + q.get("error_description", [""])[0])
+    s = jload(TOKENS + ".state", {}); s = s.get("pending") or ({s["state"]: s["at"]} if s.get("state") else {})
+    if not q.get("code"): raise Err("no login code in that link")
+    if time.time() - s.get(q.get("state", [""])[0], 0) > 1800: raise Err("that login link is old or not from this computer; start again")
+    k = keys()
+    t = req("POST", f"{API}/v2/oauth/token/", form=dict(client_key=k["client_key"], client_secret=k["client_secret"], code=q["code"][0], grant_type="authorization_code", redirect_uri=k["redirect_uri"]))
+    if "access_token" not in t: raise Err("TikTok gave no token")
+    missing = set(SCOPES.split(",")) - set(t.get("scope", "").split(","))
+    u = req("GET", f"{API}/v2/user/info/?fields=open_id,display_name,avatar_url", t["access_token"]).get("data", {}).get("user", {})
+    now = time.time(); name = u.get("display_name") or t["open_id"]
+    acc = jload(TOKENS, {})
+    acc[t["open_id"]] = dict(name=name, open_id=t["open_id"], avatar=u.get("avatar_url"), scope=t.get("scope"), access=t["access_token"], access_until=now + t["expires_in"] - 300, refresh=t["refresh_token"], refresh_until=now + t["refresh_expires_in"] - 3600, at=now)
+    jsave(TOKENS, acc); s.pop(q["state"][0], None); jsave(TOKENS + ".state", dict(pending=s))
+    return name + (f" (TikTok left out: {', '.join(sorted(missing))})" if missing else "")
+
+
+def account(name):
+    acc = jload(TOKENS, {}); n = name.lstrip("@").lower()
+    a = next((a for a in acc.values() if n in (a["name"].lower(), a["open_id"].lower())), None)
+    if not a: raise Err(f"TikTok account {name} is not connected")
+    if time.time() > a["access_until"]:
+        if time.time() > a["refresh_until"]: raise Err(f"{a['name']}: the TikTok login expired; connect it again")
+        k = keys(); t = req("POST", f"{API}/v2/oauth/token/", form=dict(client_key=k["client_key"], client_secret=k["client_secret"], grant_type="refresh_token", refresh_token=a["refresh"]))
+        now = time.time(); a.update(access=t["access_token"], access_until=now + t["expires_in"] - 300, refresh=t.get("refresh_token", a["refresh"]), refresh_until=now + t.get("refresh_expires_in", a["refresh_until"] - now) - 3600)
+        acc[a["open_id"]] = a; jsave(TOKENS, acc)
+    return a
+
+
+def accounts():
+    return [dict(name=a["name"], open_id=a["open_id"], avatar=a.get("avatar"), expires=a["refresh_until"]) for a in jload(TOKENS, {}).values()]
+
+
+def creator(a):
+    return req("POST", f"{API}/v2/post/publish/creator_info/query/", a["access"], body={})["data"]
+
+
+# ---- posting ----
+def post(name, video, caption, log=print):
+    """Direct post once TikTok approved the app ("public": true in .secrets/tiktok.json). Before that TikTok only allows direct posts
+    to private accounts, so the video goes to the account's TikTok inbox as a draft: the owner opens it, pastes the caption, posts."""
+    a = account(name); size = os.path.getsize(video)
+    draft = not keys().get("public")
+    if not draft:
+        c = creator(a); opts = c.get("privacy_level_options", []); want = "PUBLIC_TO_EVERYONE"
+        if want not in opts: raise Err(f"TikTok won't allow {want} for {a['name']} (allowed: {', '.join(opts)})")
+    if size <= 5 * MB: chunk, n = size, 1
+    else: chunk = 10 * MB; n = size // chunk  # the last chunk takes the rest (up to 128 MB)
+    src = dict(source="FILE_UPLOAD", video_size=size, chunk_size=chunk, total_chunk_count=n)
+    if draft: r = req("POST", f"{API}/v2/post/publish/inbox/video/init/", a["access"], body=dict(source_info=src))["data"]
+    else:
+        info = dict(title=caption[:2200], privacy_level=want, disable_comment=bool(c.get("comment_disabled")), disable_duet=bool(c.get("duet_disabled")), disable_stitch=bool(c.get("stitch_disabled")), video_cover_timestamp_ms=1000)
+        r = req("POST", f"{API}/v2/post/publish/video/init/", a["access"], body=dict(post_info=info, source_info=src))["data"]
+    pid, up = r["publish_id"], r["upload_url"]
+    with open(video, "rb") as f:
+        for i in range(n):
+            start = i * chunk; end = size - 1 if i == n - 1 else start + chunk - 1
+            f.seek(start); part = f.read(end - start + 1)
+            req("PUT", up, body=part, headers={"Content-Type": "video/mp4", "Content-Length": str(len(part)), "Content-Range": f"bytes {start}-{end}/{size}"}, timeout=600)
+    log(f"uploaded {size / MB:.1f} MB to {a['name']}, publish id {pid}")
+    for _ in range(120):
+        s = req("POST", f"{API}/v2/post/publish/status/fetch/", a["access"], body=dict(publish_id=pid))["data"]
+        if s.get("status") == "SEND_TO_USER_INBOX" or draft and s.get("status") == "PUBLISH_COMPLETE": return dict(publish_id=pid, status="in TikTok drafts")
+        if s.get("status") == "PUBLISH_COMPLETE": return dict(publish_id=pid, status="posted", privacy=want, post_id=(s.get("publicaly_available_post_id") or s.get("publicly_available_post_id") or [None])[0])
+        if s.get("status") == "FAILED": raise Err("TikTok: " + s.get("fail_reason", "failed"))
+        time.sleep(5)
+    return dict(publish_id=pid, status="processing")
+
+
+# ---- queue ----
+def to_ts(when):
+    try: return int(datetime.datetime.strptime(when, "%Y-%m-%d %H:%M").replace(tzinfo=ZONE).timestamp())
+    except ValueError: raise Err("time must look like 2026-12-18 19:00")
+
+
+def add(name, when, video, caption, item=None):
+    a = account(name); ts = to_ts(when)
+    if ts < time.time() - 60: raise Err("that time has already passed")
+    if not os.path.isfile(video): raise Err(f"no video at {video}")
+    cap = open(caption).read().strip() if os.path.isfile(caption) else caption.strip()
+    if not cap and keys().get("public"): raise Err("write a caption first")
+    with lock():
+        q = jload(QUEUE, []); i = max([x["id"] for x in q] + [0]) + 1
+        q.append(dict(id=i, account=a["name"], open_id=a["open_id"], when=when, ts=ts, video=os.path.abspath(video), caption=cap, status="waiting", item=item, added=time.time()))
+        jsave(QUEUE, q)
+    return i
+
+
+def remove(ids):
+    with lock():
+        q = jload(QUEUE, []); left = [x for x in q if not (x["id"] in ids and x["status"] in ("waiting", "failed", "missed"))]
+        if len(q) - len(left) != len(ids): raise Err("only waiting, failed or missed posts can be removed")
+        jsave(QUEUE, left)
+
+
+def run():
+    with lock():
+        q = jload(QUEUE, []); due = [x for x in q if x["status"] == "waiting" and x["ts"] <= time.time()]
+        for x in due:
+            if time.time() - x["ts"] > LATE: x["status"] = "missed"; continue
+            x["status"] = "posting"
+        jsave(QUEUE, q)
+    for x in [x for x in due if x["status"] == "posting"]:
+        try: x.update(post(x["open_id"], x["video"], x["caption"], log=lambda m: None), done=time.time()); x.pop("error", None)
+        except Exception as e: x.update(status="failed", error=str(e))
+        with lock():
+            q = jload(QUEUE, []); q = [x if y["id"] == x["id"] else y for y in q]; jsave(QUEUE, q)
+        print(f"#{x['id']} {x['account']}: {x['status']} {x.get('error', '')}")
+    with lock():  # finish ones TikTok was still processing
+        q = jload(QUEUE, []); ch = False
+        for x in q:
+            if x["status"] == "processing" and x.get("publish_id"):
+                try:
+                    s = req("POST", f"{API}/v2/post/publish/status/fetch/", account(x["open_id"])["access"], body=dict(publish_id=x["publish_id"]))["data"]
+                    if s.get("status") in ("PUBLISH_COMPLETE", "SEND_TO_USER_INBOX"): x["status"] = "posted" if s["status"] == "PUBLISH_COMPLETE" and keys().get("public") else "in TikTok drafts"; ch = True
+                    elif s.get("status") == "FAILED": x.update(status="failed", error="TikTok: " + s.get("fail_reason", "failed")); ch = True
+                except Err: pass
+        if ch: jsave(QUEUE, q)
+
+
+def main(a):
+    if not a or a[0] in ("-h", "--help"): print(__doc__); return
+    c = a[0]
+    if c == "connect": print(connect())
+    elif c == "finish" and len(a) == 2: print("connected:", finish(a[1]))
+    elif c == "accounts":
+        for x in accounts():
+            try: ci = creator(account(x["open_id"])); extra = f"  can post: {', '.join(ci.get('privacy_level_options', []))}; max {ci.get('max_video_post_duration_sec')} s"
+            except Err as e: extra = f"  ({e})"
+            print(x["name"], extra)
+    elif c == "add" and len(a) == 5: print("queued #", add(*a[1:]))
+    elif c == "list":
+        for x in jload(QUEUE, []): print(f"#{x['id']} {x['when']} {x['account']}: {x['status']} {x.get('error', '')}")
+    elif c == "remove" and len(a) > 1: remove([int(x) for x in a[1:]])
+    elif c == "run": run()
+    elif c == "post" and len(a) == 4: print(post(a[1], a[2], open(a[3]).read().strip() if os.path.isfile(a[3]) else a[3]))
+    else: print(__doc__); sys.exit(2)
+
+
+if __name__ == "__main__":
+    try: main(sys.argv[1:])
+    except Err as e: print("error:", e, file=sys.stderr); sys.exit(1)
+
+
+# ---- numbers (needs the user.info.stats and video.list scopes) ----
+def numbers(name):
+    """Followers and the latest videos with their numbers, for the Studio's brand page."""
+    a = account(name); have = set((a.get("scope") or "").split(","))
+    if not {"user.info.stats", "video.list"} <= have: raise Err("TikTok numbers need one more OK: connect this account again")
+    u = req("GET", f"{API}/v2/user/info/?fields=follower_count,likes_count,video_count", a["access"]).get("data", {}).get("user", {})
+    v = req("POST", f"{API}/v2/video/list/?fields=id,title,video_description,create_time,cover_image_url,share_url,view_count,like_count,comment_count,share_count,duration", a["access"], body=dict(max_count=20)).get("data", {})
+    posts = [dict(on="tt", id=x["id"], url=x.get("share_url"), title=(x.get("title") or x.get("video_description") or "").split("\n")[0][:140], type="reel", at=time.strftime("%Y-%m-%dT%H:%M:%S+0000", time.gmtime(x["create_time"])),
+                  views=x.get("view_count"), likes=x.get("like_count"), comments=x.get("comment_count"), shares=x.get("share_count"), length=x.get("duration"), pic=x.get("cover_image_url")) for x in v.get("videos", [])]
+    return dict(followers=u.get("follower_count"), likes=u.get("likes_count"), videos=u.get("video_count"), posts=posts)

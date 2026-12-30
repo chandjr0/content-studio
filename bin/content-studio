@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# content-studio          start the studio and open it in the browser
+# content-studio --demo   try it with sample posts and a pretend Meta: nothing leaves this computer
+set -e
+CODE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+if [ "$1" = --demo ]; then exec python3 "$CODE/demo/run.py"; fi
+URL="http://localhost:${STUDIO_PORT:-8790}"
+( for _ in $(seq 40); do curl -s -m 2 -o /dev/null "$URL/app.js" && break; sleep .25; done
+  if command -v xdg-open >/dev/null; then xdg-open "$URL"; elif command -v open >/dev/null; then open "$URL"; fi ) >/dev/null 2>&1 &
+exec python3 "$CODE/studio/server.py"

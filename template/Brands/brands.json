@@ -1,0 +1,13 @@
+{
+ "My Brand": {
+  "about": "One or two lines: what this page talks about.",
+  "audience": "Who should watch.",
+  "language": "English",
+  "method": "For example: our own phone videos with captions.",
+  "notes": "Rules for every video of this brand.",
+  "styles": [
+   {"name": "Fast explainer", "kind": "reel", "how": "Hook in the first two seconds, one idea, word-by-word captions, a cut every two to three seconds.", "example": ""}
+  ],
+  "competitors": []
+ }
+}

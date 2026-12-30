@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""Schedule posts on our own Facebook Pages and Instagram accounts through Meta's API.
+  post-scheduler check                                  is the token OK, and which pages/Instagram accounts can it use
+  post-scheduler add "<page name>" "2026-12-14 19:00" "<post folder>"   queue a post folder as a draft (your time zone)
+  post-scheduler list                                   show the queue
+  post-scheduler approve <id ...>                       ONLY after the owner's OK: Facebook is scheduled at Meta right away,
+                                                        Instagram waits for `run` (Meta's API can't schedule Instagram)
+  post-scheduler remove <id ...>                        drop drafts or waiting Instagram posts from the queue
+  post-scheduler run                                    publish approved Instagram posts that are due (called by a timer)
+Post folder: reel.mp4 + caption.txt, or instagram-1.png.. + instagram-caption.txt, facebook.png + facebook-caption.txt.
+The token is read from <workspace>/.secrets/meta.token and is never printed. Queue: <workspace>/Posts/queue.json."""
+import contextlib, datetime, fcntl, glob, io, json, os, re, shutil, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request, uuid
+from zoneinfo import ZoneInfo
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "studio"))
+import config
+from config import ROOT, secret
+TOKEN, QUEUE = os.environ.get("PS_TOKEN_FILE", secret("meta.token")), os.environ.get("PS_QUEUE", f"{ROOT}/Posts/queue.json")
+V, G, R = "v27.0", os.environ.get("PS_GRAPH", "https://graph.facebook.com"), os.environ.get("PS_RUPLOAD", "https://rupload.facebook.com")
+ZONE, POLL = ZoneInfo(config.get("timezone")), float(os.environ.get("PS_POLL", 10))
+GH_REPO = config.get("reel_relay_repo")  # a public repo of yours; it holds a reel for a few minutes while Instagram fetches it
+EARLY = 10 * 60  # reels take about 4 minutes to hand over, so start before the posting time
+LATE = 3 * 3600  # an Instagram post more than 3 h late is marked "missed", not posted at a bad time
+
+
+class Err(Exception):
+    pass
+
+
+def call(method, url, token, params=None, files=None, headers=None, body=None):
+    h = {"Authorization": "OAuth " + token, **(headers or {})}
+    if method == "GET" and params:
+        url += "?" + urllib.parse.urlencode(params)
+    elif files:
+        b = uuid.uuid4().hex; out = io.BytesIO(); h["Content-Type"] = "multipart/form-data; boundary=" + b
+        for k, v in (params or {}).items():
+            out.write(f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
+        for k, (fn, d) in files.items():
+            out.write(f'--{b}\r\nContent-Disposition: form-data; name="{k}"; filename="{fn}"\r\nContent-Type: image/jpeg\r\n\r\n'.encode() + d + b"\r\n")
+        out.write(f"--{b}--\r\n".encode()); body = out.getvalue()
+    elif params:
+        body = urllib.parse.urlencode(params).encode()
+    try:
+        r = json.loads(urllib.request.urlopen(urllib.request.Request(url, data=body, headers=h, method=method), timeout=600).read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            m = json.loads(e.read())
+            if "error" in m:
+                m = m["error"]; m = f'{m.get("error_user_msg") or m.get("message")} (code {m.get("code")})'
+            else:  # rupload answers with debug_info instead
+                m = f'HTTP {e.code}: {json.dumps(m)[:300]}'
+        except Exception:
+            m = f"HTTP {e.code}"
+        raise Err(m.replace(token, "***"))
+    except (urllib.error.URLError, TimeoutError) as e:
+        raise Err(f"network problem: {e}")
+    return r
+
+
+def accounts():
+    if not os.path.exists(TOKEN):
+        raise Err("no token saved yet: run bin/save-key meta in a terminal")
+    t = open(TOKEN).read().strip()
+    url, p, out = f"{G}/{V}/me/accounts", {"fields": "id,name,access_token,instagram_business_account{id,username}", "limit": 100}, {}
+    for a in call("GET", url, t, p).get("data", []):
+        out[a["name"].lower()] = dict(name=a["name"], page=a["id"], token=a["access_token"], ig=a.get("instagram_business_account"))
+    return out
+
+
+def jpeg(path):
+    from PIL import Image
+    b = io.BytesIO(); Image.open(path).convert("RGB").save(b, "JPEG", quality=95, subsampling=0)
+    return os.path.splitext(os.path.basename(path))[0] + ".jpg", b.getvalue()
+
+
+def rupload(url, token, path):
+    return call("POST", url, token, body=open(path, "rb").read(),
+                headers={"offset": "0", "file_size": str(os.path.getsize(path)), "Content-Type": "application/octet-stream"})
+
+
+def slides(d):
+    return sorted(glob.glob(glob.escape(d) + "/instagram-*.png"), key=lambda p: int(re.search(r"(\d+)\.png$", p).group(1)))
+
+
+def facebook(a, q):
+    """Schedule on Meta's side; returns the id."""
+    d, when, tk, pg = q["folder"], q["ts"], a["token"], a["page"]
+    if not time.time() + 11 * 60 < when < time.time() + 29 * 86400:
+        raise Err("Facebook needs a time between 11 minutes and 29 days from now")
+    if q["kind"] == "reel":
+        s = call("POST", f"{G}/{V}/{pg}/video_reels", tk, {"upload_phase": "start"})
+        rupload(f"{R}/video-upload/{V}/{s['video_id']}", tk, d + "/reel.mp4")
+        call("POST", f"{G}/{V}/{pg}/video_reels", tk, dict(upload_phase="finish", video_id=s["video_id"], video_state="SCHEDULED",
+             scheduled_publish_time=when, description=open(d + "/caption.txt").read().strip()))
+        return s["video_id"]
+    r = call("POST", f"{G}/{V}/{pg}/photos", tk, dict(message=open(d + "/facebook-caption.txt").read().strip(), published="false", scheduled_publish_time=when),
+             files={"source": jpeg(d + "/facebook.png")})
+    return r.get("post_id") or r["id"]
+
+
+def ready(cid, tk):
+    for _ in range(60):
+        s = call("GET", f"{G}/{V}/{cid}", tk, {"fields": "status_code,status"})
+        if s.get("status_code") == "FINISHED":
+            return
+        if s.get("status_code") in ("ERROR", "EXPIRED"):
+            raise Err("Instagram refused the file: " + str(s.get("status")))
+        time.sleep(POLL)
+    raise Err("Instagram is still processing the file after 10 minutes")
+
+
+@contextlib.contextmanager
+def public_link(path):
+    """Put a reel on your GitHub as a public file with a random name for a few minutes, so Instagram can fetch it, then delete it.
+    Why: Instagram's direct upload fails (400 ProcessingFailedError) and a link from our own Page is only 720p."""
+    if not GH_REPO: raise Err('Instagram reels need "reel_relay_repo" in config.json; see docs/setup.md')
+    gh = [os.environ.get("PS_GH") or shutil.which("gh") or os.path.expanduser("~/.local/bin/gh")]; repo = ["--repo", GH_REPO]
+    def run_gh(*c):
+        try: return subprocess.run(gh + list(c) + repo, capture_output=True, text=True, timeout=900)
+        except (OSError, subprocess.TimeoutExpired) as e: raise Err(f"GitHub upload problem: {type(e).__name__}")
+    def drop(tag):
+        for _ in range(3):
+            if run_gh("release", "delete", tag, "--yes", "--cleanup-tag").returncode == 0: return
+            time.sleep(POLL)
+        print(f"warning: temporary file {tag} is still on GitHub; it is removed at the next reel", file=sys.stderr)
+    for l in run_gh("release", "list", "--limit", "50").stdout.splitlines():  # left behind by a crash
+        t = re.search(r"\breel-tmp-[0-9a-f]{12}\b", l)
+        if t: drop(t.group(0))
+    n = uuid.uuid4().hex; tag = "reel-tmp-" + n[:12]
+    with tempfile.TemporaryDirectory() as tmp:
+        os.symlink(os.path.realpath(path), f"{tmp}/{n}.mp4")
+        try:
+            r = run_gh("release", "create", tag, f"{tmp}/{n}.mp4", "--title", "Temporary file", "--notes", "Removed automatically.")
+            if r.returncode: raise Err("GitHub upload failed: " + r.stderr.strip()[-200:])
+            yield f"https://github.com/{GH_REPO}/releases/download/{tag}/{n}.mp4"
+        finally:
+            drop(tag)
+
+
+def collab(d):
+    """Optional collaborators.txt in the post folder: up to 3 Instagram usernames, one per line. They get an invite to accept in the app."""
+    f = d + "/collaborators.txt"
+    names = [x.strip().lstrip("@") for x in open(f).read().split()][:3] if os.path.exists(f) else []
+    return {"collaborators": json.dumps(names)} if names else {}
+
+
+def prepare(a, q):
+    """Hand the files to Instagram without publishing; returns the container id (valid for 24 hours)."""
+    d, tk, ig = q["folder"], a["token"], a["ig"]["id"]
+    media = f"{G}/{V}/{ig}/media"
+    if q["kind"] == "reel":
+        with public_link(d + "/reel.mp4") as url:
+            c = call("POST", media, tk, dict(media_type="REELS", video_url=url, caption=open(d + "/caption.txt").read().strip(), **collab(d)))["id"]
+            ready(c, tk)  # Instagram has its own copy now, so the public file can go
+    else:
+        # Instagram only takes public image links: park each image on our own Page as a hidden photo and use that link (temporary=true is refused with code 200 for our token)
+        urls = []
+        for s in slides(d):
+            p = call("POST", f"{G}/{V}/{a['page']}/photos", tk, dict(published="false"), files={"source": jpeg(s)})["id"]
+            urls.append(max(call("GET", f"{G}/{V}/{p}", tk, {"fields": "images"})["images"], key=lambda i: i["width"])["source"])
+        cap = open(d + "/instagram-caption.txt").read().strip()
+        if len(urls) == 1:
+            c = call("POST", media, tk, dict(image_url=urls[0], caption=cap, **collab(d)))["id"]
+        else:
+            kids = [call("POST", media, tk, dict(image_url=u, is_carousel_item="true"))["id"] for u in urls]
+            for k in kids:
+                ready(k, tk)
+            c = call("POST", media, tk, dict(media_type="CAROUSEL", children=",".join(kids), caption=cap, **collab(d)))["id"]
+    ready(c, tk)
+    return c
+
+
+def instagram(a, q, before_publish):
+    c = q["ig_ready"]["id"] if q.get("ig_ready", {}).get("at", 0) > time.time() - 20 * 3600 else prepare(a, q)
+    before_publish()
+    return call("POST", f'{G}/{V}/{a["ig"]["id"]}/media_publish', a["token"], {"creation_id": c})["id"]
+
+
+def load():
+    return json.load(open(QUEUE)) if os.path.exists(QUEUE) else []
+
+
+def save(q):
+    json.dump(q, open(QUEUE + ".tmp", "w"), indent=1, ensure_ascii=False); os.replace(QUEUE + ".tmp", QUEUE)
+
+
+def show(i):
+    t = datetime.datetime.fromtimestamp(i["ts"], ZONE).strftime("%a %d %b %I:%M %p")
+    print(f'{i["id"]:>3}  {t}  {i["account"]:<14} {i["kind"]:<8} FB: {i["fb"]:<10} IG: {i["ig"]:<10} {os.path.basename(i["folder"])}' + (f'\n     ! {i["error"]}' if i.get("error") else ""))
+
+
+def add(acc, when, folder):
+    d = os.path.abspath(folder).rstrip("/") if not folder.startswith("/") else folder.rstrip("/")
+    reel, sl = os.path.exists(d + "/reel.mp4"), slides(d)
+    need = ["caption.txt"] if reel else ["instagram-caption.txt", "facebook.png", "facebook-caption.txt"]
+    miss = [n for n in need if not os.path.exists(f"{d}/{n}")]
+    if not (reel or sl) or miss:
+        raise Err(f"not a complete post folder ({', '.join(miss) or 'no images or reel'}): {d}")
+    if len(sl) > 10:
+        raise Err("more than 10 slides")
+    cap = open(d + ("/caption.txt" if reel else "/instagram-caption.txt")).read().strip()
+    if len(cap) > 2200 or cap.count("#") > 30:
+        raise Err("Instagram caption is over 2200 characters or 30 hashtags")
+    if reel:
+        s = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", d + "/reel.mp4"], capture_output=True, text=True).stdout or 0)
+        if not 3 <= s <= 90:
+            raise Err(f"reel is {s:.0f} s; Facebook's API takes 3 to 90 s")
+    ts = int(datetime.datetime.strptime(when, "%Y-%m-%d %H:%M").replace(tzinfo=ZONE).timestamp())
+    if ts < time.time():
+        raise Err("that time has already passed")
+    q = load()
+    if any(i["folder"] == d and i["account"].lower() == acc.lower() for i in q):
+        raise Err("this folder is already in the queue for that account")
+    i = dict(id=max([x["id"] for x in q], default=0) + 1, account=acc, ts=ts, folder=d, kind="reel" if reel else "carousel" if len(sl) > 1 else "image", fb="draft", ig="draft")
+    q.append(i); save(q); show(i)
+
+
+def approve(ids):
+    acc, q = accounts(), load()
+    for i in q:
+        if i["id"] not in ids:
+            continue
+        a = acc.get(i["account"].lower())
+        if not a:
+            raise Err(f'no page called "{i["account"]}": try `check`')
+        i.pop("error", None)
+        if i["ig"] == "draft":
+            i["ig"] = "waiting" if a["ig"] else "no account"
+        if i["fb"] in ("draft", "failed"):
+            i["fb"] = "sending"; save(q)  # if this crashes, "sending" is never retried by itself: look at the Page first
+            try:
+                i["fb_id"] = facebook(a, i); i["fb"] = "scheduled"
+            except Err as e:
+                i["fb"], i["error"] = "failed", f"Facebook: {e}"
+        save(q); show(i)
+
+
+def run():
+    q = load(); due = [i for i in q if i["ig"] == "waiting" and i["ts"] <= time.time()]
+    soon = [i for i in q if i["ig"] == "waiting" and i["kind"] == "reel" and time.time() < i["ts"] <= time.time() + EARLY and not i.get("ig_ready")]
+    if not due and not soon:
+        return
+    for i in [x for x in due if time.time() - x["ts"] > LATE]:
+        i["ig"], i["error"] = "missed", "Instagram: computer was off at posting time"; due.remove(i); show(i)
+    save(q)
+    acc = accounts() if due or soon else {}
+    for i in due:
+        def mark():
+            i["ig"] = "publishing"; save(q)  # same idea: never publish twice
+        try:
+            i["ig_id"] = instagram(acc[i["account"].lower()], i, mark); i["ig"] = "posted"; i.pop("error", None)
+        except Err as e:
+            i["tries"] = i.get("tries", 0) + 1; i["error"] = f"Instagram: {e}"
+            if i["ig"] == "publishing":
+                i["ig"] = "check"  # the publish call itself failed: look at the profile before trying again
+            elif i["tries"] >= 3:
+                i["ig"] = "failed"
+        save(q); show(i)
+    for i in soon:
+        try:
+            i["ig_ready"] = dict(id=prepare(acc[i["account"].lower()], i), at=int(time.time())); i.pop("error", None)
+        except Err as e:
+            i["error"] = f"Instagram, preparing the reel (tries again): {e}"
+        save(q); show(i)
+
+
+def main(a):
+    if not a or a[0] not in ("check", "add", "list", "approve", "remove", "run"):
+        sys.exit(__doc__)
+    lock = open(QUEUE + ".lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if a[0] == "run" else 0))
+    except BlockingIOError:
+        return
+    if a[0] == "check":
+        for x in accounts().values():
+            print(f'{x["name"]:<20} Instagram: {"@" + x["ig"]["username"] if x["ig"] else "not linked"}')
+    elif a[0] == "add":
+        add(*a[1:4])
+    elif a[0] == "list":
+        for i in sorted(load(), key=lambda i: i["ts"]):
+            show(i)
+    elif a[0] == "approve":
+        approve([int(x) for x in a[1:]])
+    elif a[0] == "remove":
+        ids, q = [int(x) for x in a[1:]], load()
+        for i in q:
+            if i["id"] in ids and i["fb"] == "scheduled":
+                print(f'note: {i["id"]} is already scheduled on Facebook; delete it in Business Suite > Planner too')
+        save([i for i in q if i["id"] not in ids])
+    else:
+        run()
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except Err as e:
+        sys.exit(f"Error: {e}")

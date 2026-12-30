@@ -1,0 +1,13 @@
+# your content, settings and keys
+/workspace/
+.secrets/
+*.token
+*.key
+.env*
+
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
+.idea/
+.vscode/

@@ -1,0 +1,8 @@
+{
+ "timezone": "UTC",
+ "default_brand": "",
+ "default_voice": "",
+ "voice_languages": ["en"],
+ "reel_relay_repo": "",
+ "whisper_dir": ""
+}

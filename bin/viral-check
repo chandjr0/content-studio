@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""Viral check: measures the parts of a short video that can be measured (length, cuts, pace, loudness, silence).
+Usage:  viral-check <video.mp4> [edit-folder]
+  edit-folder (optional): a folder with assets/voice.wav and assets/music.wav, to measure how far the music sits under the voice.
+Writes <video>.viral-check.txt and <video>.frame0.jpg (the first frame = the feed thumbnail) next to the video. Needs ffmpeg.
+The limits are rules of thumb, not guarantees: change them to fit your own results."""
+import os, re, subprocess, sys
+
+if len(sys.argv) < 2:
+    sys.exit(__doc__)
+VID = sys.argv[1]
+EDIT = sys.argv[2] if len(sys.argv) > 2 else None
+run = lambda *a: subprocess.run(a, capture_output=True, text=True)
+
+
+def lufs(f):
+    e = run("ffmpeg", "-hide_banner", "-nostats", "-i", f, "-af", "ebur128=peak=true", "-f", "null", "-").stderr
+    i = float(re.findall(r"I:\s+(-?[\d.]+) LUFS", e)[-1])
+    p = float(re.findall(r"Peak:\s+(-?[\d.]+) dBFS", e)[-1])
+    return i, p
+
+
+dur = float(run("ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", VID).stdout)
+I, P = lufs(VID)
+# shot changes (scene cuts) on a small copy of the picture
+sc = run("ffmpeg", "-hide_banner", "-i", VID, "-vf", "scale=270:-2,scdet=threshold=12", "-an", "-f", "null", "-").stderr
+cuts = sorted(set(round(float(x), 2) for x in re.findall(r"lavfi\.scd\.time:\s*([\d.]+)", sc)))
+cuts = [c for i, c in enumerate(cuts) if i == 0 or c - cuts[i - 1] > .25]
+bounds = [0.0] + cuts + [dur]
+shots = [b - a for a, b in zip(bounds, bounds[1:])]
+longest = max(shots)
+longest_at = bounds[shots.index(longest)]
+# silences in the sound (voice + music + effects together)
+si = run("ffmpeg", "-hide_banner", "-i", VID, "-af", "silencedetect=n=-45dB:d=0.6", "-f", "null", "-").stderr
+sil = [(float(a), float(b)) for a, b in re.findall(r"silence_start: ([\d.]+)[\s\S]*?silence_end: ([\d.]+)", si)]
+sil_mid = [s for s in sil if 1.0 < s[0] < dur - 1.5]
+# music under the voice
+gap = None
+if EDIT and os.path.exists(os.path.join(EDIT, "assets/voice.wav")) and os.path.exists(os.path.join(EDIT, "assets/music.wav")):
+    gap = lufs(os.path.join(EDIT, "assets/voice.wav"))[0] - lufs(os.path.join(EDIT, "assets/music.wav"))[0]
+frame0 = os.path.splitext(VID)[0] + ".frame0.jpg"
+run("ffmpeg", "-v", "error", "-y", "-i", VID, "-frames:v", "1", "-vf", "scale=540:-2", frame0)
+
+rows = []
+def chk(name, ok, value, rule):
+    rows.append((("PASS" if ok == 1 else "WARN" if ok == 0 else "FAIL"), name, value, rule))
+
+chk("Length", 1 if 35 <= dur <= 90 else 0, f"{dur:.1f} s", "35 to 90 s")
+chk("First cut", 1 if cuts and cuts[0] <= 3.0 else 0, f"{cuts[0]:.2f} s" if cuts else "none", "the picture changes within 3 s (viewers leave at about 2 s)")
+avg = dur / len(shots)
+chk("Average shot", 1 if avg <= 3.2 else (0 if avg <= 4.5 else -1), f"{avg:.2f} s ({len(shots)} shots)", "about one change every 2-3 s")
+chk("Longest shot", 1 if longest <= 6 else (0 if longest <= 9 else -1), f"{longest:.1f} s at {longest_at:.1f} s", "nothing static longer than about 6 s (an avatar line may run to 8-9 s with graphics moving)")
+chk("Loudness", 1 if -18 <= I <= -13 else 0, f"{I:.1f} LUFS", "-14 to -16 LUFS for Reels")
+chk("Peak", 1 if P <= -1.0 else -1, f"{P:.1f} dBFS", "at or below -1 dBFS")
+chk("Dead air", 1 if not sil_mid else 0, ", ".join(f"{a:.1f}-{b:.1f} s" for a, b in sil_mid) or "none", "no silence over 0.6 s inside the video")
+if gap is not None:
+    chk("Music under voice", 1 if gap >= 12 else (0 if gap >= 9 else -1), f"{gap:.1f} LU below", "about 15 LU below the voice")
+
+out = [f"VIRAL CHECK (measured) {os.path.basename(VID)}", ""]
+out += [f"{s:4}  {n:18} {v:28} {r}" for s, n, v, r in rows]
+out += ["", f"Score: {sum(1 for r in rows if r[0] == 'PASS')}/{len(rows)} measured checks pass.",
+        f"First frame (the thumbnail): {frame0}",
+        "Next: score the judged half (hook, topic, emotion, curiosity, payoff, share trigger, CTA) yourself."]
+txt = "\n".join(out)
+open(os.path.splitext(VID)[0] + ".viral-check.txt", "w").write(txt + "\n")
+print(txt)

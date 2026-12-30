@@ -1,0 +1,22 @@
+name: Bug report
+description: Something does not work as it should
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Please remove tokens, account names and private posts before you paste anything.
+  - type: textarea
+    id: what
+    attributes: {label: What happened, description: "And what did you expect?"}
+    validations: {required: true}
+  - type: textarea
+    id: steps
+    attributes: {label: Steps to repeat it}
+    validations: {required: true}
+  - type: dropdown
+    id: demo
+    attributes: {label: "Does it also happen in the demo?", options: ["Yes", "No", "Not tried"]}
+    validations: {required: true}
+  - type: input
+    id: system
+    attributes: {label: System, placeholder: "Ubuntu 24.04, Python 3.12, Chrome"}
