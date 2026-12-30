@@ -32,7 +32,7 @@ There is no hosted service, no database and no sign-up. Your posts, settings and
 
 The demo uses invented brands and a pretend Meta that runs on your computer. You need no accounts, and nothing is posted.
 
-You need Python 3.10 or newer and [ffmpeg](https://ffmpeg.org/download.html), on Linux or macOS. On Windows, use WSL.
+You need Python 3.10 or newer and [ffmpeg](https://ffmpeg.org/download.html), on Linux or macOS. On Windows, use WSL. On Ubuntu, install both with `sudo apt install ffmpeg python3-venv`.
 
 ```bash
 git clone https://github.com/chandjr0/content-studio.git
